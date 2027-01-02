@@ -3605,6 +3605,9 @@ let _unifiedPushTimer = null;
 let _unifiedKnownVersion = '';
 let _unifiedPendingRender = false;
 let _lastBundleSignature = '';
+let _unifiedPushQueued = false;
+let _unifiedPushQueuedReason = 'Sinkronisasi Otomatis';
+let _unifiedLegacyScriptDetected = false;
 
 function isUserActivelyEditing() {
   const el = document.activeElement;
@@ -3677,9 +3680,15 @@ async function checkUnifiedVersionAndPull(silent = true) {
       if (vTimer) clearTimeout(vTimer);
       const vJson = await vRes.json();
       if (vJson && vJson.ok && vJson.version !== undefined) {
+        _unifiedLegacyScriptDetected = false;
         const remoteVer = String(vJson.version || '0');
         if (remoteVer && remoteVer === _unifiedKnownVersion) {
           return { ok: true, unchanged: true };
+        }
+      } else if (vJson && vJson.ok === false && String(vJson.error || '').includes('getVersion')) {
+        _unifiedLegacyScriptDetected = true;
+        if (STATE.isAdmin && typeof updateAdminAutoSyncStatus === 'function') {
+          updateAdminAutoSyncStatus('error', 'Apps Script Terpadu masih versi lama — update dengan Script_Terpadu_AutoSync.gs (Deploy → Versi baru) agar foto, tema, profil, guru & alumni tersinkron ke semua perangkat.');
         }
       }
       // Jika script lama tidak mengenal getVersion, lanjut fallback ke loadAll
@@ -3726,8 +3735,9 @@ async function autoPullUnifiedBundle(silent = true) {
     _suppressUnifiedAutoPush = true;
     const prevModSup = (typeof _suppressModuleAutoPush !== 'undefined') ? _suppressModuleAutoPush : false;
     _suppressModuleAutoPush = true;
+    const allowEmptyOverwrite = !!(remoteVer && remoteVer !== '0');
     try {
-      if (typeof applyRecoveredBundle === 'function') applyRecoveredBundle(b);
+      if (typeof applyRecoveredBundle === 'function') applyRecoveredBundle(b, allowEmptyOverwrite);
       const freshDb = loadDB();
       freshDb.settings = freshDb.settings || {};
       freshDb.settings.last_full_sync = new Date().toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' });
@@ -3748,16 +3758,32 @@ async function autoPullUnifiedBundle(silent = true) {
     _unifiedInitialPullDone = true;
     if (timer) clearTimeout(timer);
     _unifiedAutoSyncInFlight = false;
+    if (_unifiedPushQueued && !_suppressUnifiedAutoPush && STATE.isAdmin) {
+      const qReason = _unifiedPushQueuedReason;
+      _unifiedPushQueued = false;
+      scheduleUnifiedAutoPush(qReason, 350);
+    }
   }
 }
 
-function scheduleUnifiedAutoPush(reason = 'Sinkronisasi Otomatis', delayMs = 1500) {
-  if (!_unifiedInitialPullDone || _suppressUnifiedAutoPush) return;
+function scheduleUnifiedAutoPush(reason = 'Sinkronisasi Otomatis', delayMs = 900) {
+  if (_suppressUnifiedAutoPush) return;
   const url = typeof getUnifiedGasUrl === 'function' ? getUnifiedGasUrl() : '';
   if (!url || !url.startsWith('http')) return;
+  // Jangan buang perubahan Admin jika tarikan awal belum selesai: antrekan agar langsung dikirim
+  if (!_unifiedInitialPullDone) {
+    _unifiedPushQueued = true;
+    _unifiedPushQueuedReason = reason;
+    return;
+  }
   if (_unifiedPushTimer) clearTimeout(_unifiedPushTimer);
   _unifiedPushTimer = setTimeout(async () => {
-    if (_unifiedAutoSyncInFlight || _suppressUnifiedAutoPush) return;
+    if (_suppressUnifiedAutoPush) return;
+    if (_unifiedAutoSyncInFlight) {
+      _unifiedPushQueued = true;
+      _unifiedPushQueuedReason = reason;
+      return;
+    }
     _unifiedAutoSyncInFlight = true;
     if (STATE.isAdmin && typeof updateAdminAutoSyncStatus === 'function') {
       updateAdminAutoSyncStatus('syncing', 'Menyinkronkan ' + reason + ' ke semua perangkat...');
@@ -3777,7 +3803,10 @@ function scheduleUnifiedAutoPush(reason = 'Sinkronisasi Otomatis', delayMs = 150
       });
       const json = await res.json();
       if (json && json.ok) {
-        if (json.version) _unifiedKnownVersion = String(json.version);
+        if (json.version) {
+          _unifiedKnownVersion = String(json.version);
+          _unifiedLegacyScriptDetected = false;
+        }
         _lastBundleSignature = computeQuickBundleSig(bundle);
         const freshDb = loadDB();
         freshDb.settings = freshDb.settings || {};
@@ -3785,7 +3814,11 @@ function scheduleUnifiedAutoPush(reason = 'Sinkronisasi Otomatis', delayMs = 150
         localStorage.setItem(STORAGE_KEY, JSON.stringify(freshDb));
         STATE.settings.last_full_sync = freshDb.settings.last_full_sync;
         if (STATE.isAdmin && typeof updateAdminAutoSyncStatus === 'function') {
-          updateAdminAutoSyncStatus('done', 'Tersinkron otomatis ke semua perangkat • ' + new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
+          if (_unifiedLegacyScriptDetected) {
+            updateAdminAutoSyncStatus('error', 'Data tersimpan lokal, namun Apps Script Terpadu masih versi lama — update dengan Script_Terpadu_AutoSync.gs (Deploy → Versi baru).');
+          } else {
+            updateAdminAutoSyncStatus('done', 'Tersinkron otomatis ke semua perangkat • ' + new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
+          }
         }
       } else {
         const errMsg = String((json && json.error) || 'Respons tidak valid.');
@@ -3799,10 +3832,15 @@ function scheduleUnifiedAutoPush(reason = 'Sinkronisasi Otomatis', delayMs = 150
       }
     } catch (_) {
       if (STATE.isAdmin && typeof updateAdminAutoSyncStatus === 'function') {
-        updateAdminAutoSyncStatus('error', 'Koneksi sinkron semua perangkat terganggu — dicoba ulang pada perubahan berikutnya.');
+        updateAdminAutoSyncStatus('error', 'Koneksi sinkron semua perangkat terganggu — akan dicoba ulang otomatis.');
       }
     } finally {
       _unifiedAutoSyncInFlight = false;
+      if (_unifiedPushQueued && !_suppressUnifiedAutoPush && STATE.isAdmin) {
+        const nextReason = _unifiedPushQueuedReason;
+        _unifiedPushQueued = false;
+        scheduleUnifiedAutoPush(nextReason, 500);
+      }
     }
   }, delayMs);
 }
@@ -4048,7 +4086,7 @@ function autoSyncAllFromSheets() {
       autoSyncKegiatanFromSheet(true),
       autoSyncAlumniFromSheet(true),
     ]).then(() => {
-      if (STATE.isAdmin) {
+      if (STATE.isAdmin && !_unifiedLegacyScriptDetected) {
         updateAdminAutoSyncStatus('done', 'Sinkron otomatis aktif • Terakhir cek ' + new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
       }
     });
@@ -5374,18 +5412,19 @@ function viewPrestasi() {
               Portal Resmi Prestasi • ${esc(STATE.settings.school_name)}
             </div>
             <h1 class="font-heading font-extrabold text-2xl sm:text-4xl leading-tight">Pendataan Kejuaraan & Prestasi Siswa</h1>
-            <p class="text-sm text-white/85 mt-2">Dokumentasi capaian lomba siswa di bidang akademik, olahraga, seni, dan keagamaan lengkap dengan piagam digital & ekspor laporan.</p>
+            <p class="text-sm text-white/85 mt-2">Dokumentasi capaian lomba siswa di bidang akademik, olahraga, seni, dan keagamaan lengkap dengan piagam digital${STATE.isAdmin ? " & ekspor laporan" : ""}.</p>
           </div>
           <div class="flex flex-wrap gap-2 shrink-0">
             <button type="button" onclick="navigate('prestasi-form')" class="px-5 py-2.5 rounded-xl text-xs font-bold btn-accent shadow-md inline-flex items-center gap-1.5">
               <i data-lucide="plus-circle" class="w-4 h-4"></i> Lapor Prestasi Baru
             </button>
+            ${STATE.isAdmin ? `
             <button type="button" onclick="exportPrestasiExcel(getFilteredPrestasi('pub'))" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-white/15 text-white border border-white/25 hover:bg-white/25 inline-flex items-center gap-1.5">
               <i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Excel
             </button>
             <button type="button" onclick="exportPrestasiPDF(getFilteredPrestasi('pub'))" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-white/15 text-white border border-white/25 hover:bg-white/25 inline-flex items-center gap-1.5">
               <i data-lucide="file-text" class="w-4 h-4"></i> PDF
-            </button>
+            </button>` : ''}
           </div>
         </div>
       </section>
@@ -6025,6 +6064,7 @@ async function downloadPrestasiCertPDF(id) {
 
 // ---------- EXPORT EXCEL & PDF ----------
 function exportPrestasiExcel(rows) {
+  if (!STATE.isAdmin) { showToast('Fitur ekspor prestasi hanya dapat diakses oleh Admin.', 'error'); return; }
   if (!window.XLSX) { showToast('Library Excel belum siap.', 'error'); return; }
   if (!rows.length) { showToast('Tidak ada data untuk diekspor.', 'error'); return; }
   const data = rows.map((r, i) => ({
@@ -6052,6 +6092,7 @@ function exportPrestasiExcel(rows) {
 }
 
 function exportPrestasiPDF(rows) {
+  if (!STATE.isAdmin) { showToast('Fitur ekspor prestasi hanya dapat diakses oleh Admin.', 'error'); return; }
   if (!window.jspdf || !window.jspdf.jsPDF) { showToast('Library PDF belum siap.', 'error'); return; }
   if (!rows.length) { showToast('Tidak ada data untuk diekspor.', 'error'); return; }
   const { jsPDF } = window.jspdf;
@@ -6616,6 +6657,7 @@ async function pullPrestasiFromSheets() {
 }
 
 function exportPrestasiJSON() {
+  if (!STATE.isAdmin) { showToast('Fitur ekspor prestasi hanya dapat diakses oleh Admin.', 'error'); return; }
   const ps = loadPrestasiState();
   const blob = new Blob([JSON.stringify(ps, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
@@ -6626,6 +6668,7 @@ function exportPrestasiJSON() {
 }
 
 function importPrestasiJSON(input) {
+  if (!STATE.isAdmin) { showToast('Fitur impor prestasi hanya dapat diakses oleh Admin.', 'error'); return; }
   const file = input.files && input.files[0];
   if (!file) return;
   const reader = new FileReader();
@@ -8489,11 +8532,12 @@ function buildCurrentFullBundle() {
   };
 }
 
-function applyRecoveredBundle(b) {
+function applyRecoveredBundle(b, allowEmptyOverwrite = false) {
   const prevUni = _suppressUnifiedAutoPush;
   const prevMod = (typeof _suppressModuleAutoPush !== 'undefined') ? _suppressModuleAutoPush : false;
   _suppressUnifiedAutoPush = true;
   _suppressModuleAutoPush = true;
+  const okArr = (arr) => Array.isArray(arr) && (allowEmptyOverwrite || arr.length > 0);
   try {
     const db = loadDB();
     if (b.settings && Object.keys(b.settings).length) {
@@ -8511,8 +8555,8 @@ function applyRecoveredBundle(b) {
       }
       if (String(db.settings.alumni_sheet_url || '').includes('script.google.com')) db.settings.alumni_sheet_url = '';
     }
-    if (Array.isArray(b.announcements) && b.announcements.length) db.announcements = b.announcements;
-    if (Array.isArray(b.registrations) && b.registrations.length) db.registrations = b.registrations;
+    if (okArr(b.announcements)) db.announcements = b.announcements;
+    if (okArr(b.registrations)) db.registrations = b.registrations;
     if (Array.isArray(b.admin_users) && b.admin_users.length) db.admin_users = b.admin_users;
     db.settings.last_full_sync = new Date().toLocaleString('id-ID');
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (_) {}
@@ -8523,13 +8567,13 @@ function applyRecoveredBundle(b) {
     STATE.registeredCount = db.registrations.length;
 
     const ps = loadPrestasiState();
-    if (Array.isArray(b.prestasi_records) && b.prestasi_records.length) ps.records = b.prestasi_records;
+    if (okArr(b.prestasi_records)) ps.records = b.prestasi_records;
     if (Array.isArray(b.prestasi_categories) && b.prestasi_categories.length) ps.categories = b.prestasi_categories;
     ps.settings.lastSync = db.settings.last_full_sync;
     savePrestasiState(ps);
-    if (Array.isArray(b.teachers) && b.teachers.length) saveTeachers(b.teachers);
-    if (Array.isArray(b.alumni) && b.alumni.length && typeof saveAlumniList === 'function') saveAlumniList(b.alumni);
-    if (Array.isArray(b.kegiatan_regs) && b.kegiatan_regs.length && typeof saveKegiatanRegs === 'function') saveKegiatanRegs(b.kegiatan_regs);
+    if (okArr(b.teachers)) saveTeachers(b.teachers);
+    if (okArr(b.alumni) && typeof saveAlumniList === 'function') saveAlumniList(b.alumni);
+    if (okArr(b.kegiatan_regs) && typeof saveKegiatanRegs === 'function') saveKegiatanRegs(b.kegiatan_regs);
     if (Array.isArray(b.kegiatan_schema) && b.kegiatan_schema.length && typeof saveKegiatanSchema === 'function') saveKegiatanSchema(b.kegiatan_schema);
     if (b.settings && (b.settings.kegiatan_whatsapp !== undefined || b.settings.kegiatan_wa_label !== undefined)) {
       try {
@@ -8542,8 +8586,8 @@ function applyRecoveredBundle(b) {
     if (b.settings && b.settings.siswa_batas_jam && typeof SISWA_SETTING_STORAGE_KEY !== 'undefined') {
       try { localStorage.setItem(SISWA_SETTING_STORAGE_KEY, String(b.settings.siswa_batas_jam)); } catch (_) {}
     }
-    if (Array.isArray(b.siswa) && b.siswa.length && typeof saveSiswa === 'function') saveSiswa(b.siswa);
-    if (Array.isArray(b.siswa_absensi) && b.siswa_absensi.length && typeof saveSiswaAbsensi === 'function') saveSiswaAbsensi(b.siswa_absensi);
+    if (okArr(b.siswa) && typeof saveSiswa === 'function') saveSiswa(b.siswa);
+    if (okArr(b.siswa_absensi) && typeof saveSiswaAbsensi === 'function') saveSiswaAbsensi(b.siswa_absensi);
 
     applyThemeAndBrand();
   } finally {

@@ -85,11 +85,25 @@ function asText(v) {
   return s ? "'" + s : '';
 }
 
+function getFormulaSeparator_() {
+  try {
+    const loc = String(SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetLocale() || 'id_ID').toLowerCase();
+    // Lokal Indonesia & Eropa memakai titik koma (;) sebagai pemisah argumen rumus
+    if (/^(id|in|de|fr|es|it|nl|pt|pl|ru|tr|vi|cs|da|fi|hu|nb|no|ro|sk|sl|sv|uk)\b/.test(loc)) {
+      return ';';
+    }
+    return ',';
+  } catch (e) {
+    return ';';
+  }
+}
+
 function asHyperlink(v, label) {
   const s = (v === undefined || v === null) ? '' : String(v).trim();
   if (!s) return '';
   if (/^https?:\/\//i.test(s)) {
-    return '=HYPERLINK("' + s.replace(/"/g, '""') + '","' + String(label || 'Buka Berkas').replace(/"/g, '""') + '")';
+    const sep = getFormulaSeparator_();
+    return '=HYPERLINK("' + s.replace(/"/g, '""') + '"' + sep + '"' + String(label || 'Buka Berkas').replace(/"/g, '""') + '")';
   }
   return s;
 }

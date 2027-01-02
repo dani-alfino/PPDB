@@ -213,7 +213,7 @@ function doPost(e) {
       if (siswaList.length > 0) {
         const rows = siswaList.map(function(s) {
           const fotoUrl = String(s.foto_url || (String(s.foto || '').indexOf('http') === 0 ? s.foto : '') || '').trim();
-          const fotoCell = fotoUrl ? '=HYPERLINK("' + fotoUrl.replace(/"/g, '""') + '","Lihat Foto")' : '';
+          const fotoCell = fotoUrl ? '=HYPERLINK("' + fotoUrl.replace(/"/g, '""') + '"' + (/^(id|in|de|fr|es|it|nl|pt|pl|ru|tr|vi)\b/i.test(String(ss.getSpreadsheetLocale() || 'id_ID')) ? ';' : ',') + '"Lihat Foto")' : '';
           return [
             String(s.id || ''),
             asText(s.nisn),

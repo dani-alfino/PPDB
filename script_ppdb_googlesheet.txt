@@ -1,0 +1,285 @@
+/**
+ * =====================================================================
+ * GOOGLE APPS SCRIPT — PENYIMPANAN PENDAFTARAN PPDB KE GOOGLE SHEET
+ * MI Tsamrotul Huda
+ * =====================================================================
+ * Cara Pemasangan:
+ * 1. Buka Google Sheets baru (misal: "Data PPDB MI Tsamrotul Huda").
+ * 2. Klik menu: Ekstensi → Apps Script.
+ * 3. Hapus semua kode bawaan, lalu tempel (paste) seluruh script ini.
+ * 4. (Opsional) Ubah FOLDER_DRIVE_NAME jika ingin nama folder lain di Google Drive.
+ * 5. Klik tombol Simpan (Ctrl + S).
+ * 6. Klik tombol Terapkan (Deploy) → Deployment baru (New deployment).
+ * 7. Pilih jenis: Aplikasi Web (Web app).
+ *    - Jalankan sebagai (Execute as): Saya (Me)
+ *    - Yang memiliki akses (Who has access): Siapa saja (Anyone)
+ * 8. Klik Terapkan → Izinkan akses (Authorize access).
+ * 9. Salin URL Web App yang berakhir dengan /exec.
+ * 10. Buka Admin Website Madrasah → Pengaturan Apps Script → tempel URL
+ *     tersebut pada kolom Apps Script khusus PPDB → Simpan → Tes Koneksi.
+ * =====================================================================
+ */
+
+const SHEET_NAME_PPDB = 'PPDB_Registrations';
+const FOLDER_DRIVE_NAME = 'Berkas_PPDB_MI_Tsamrotul_Huda';
+
+const PPDB_HEADERS = [
+  'Timestamp',
+  'No. Registrasi',
+  'Kode Akses',
+  'Status',
+  'Program Kelas',
+  'Nama Lengkap Siswa',
+  'NIK Siswa',
+  'NISN',
+  'Tempat Lahir',
+  'Tanggal Lahir',
+  'Jenis Kelamin',
+  'Agama',
+  'Alamat',
+  'RT/RW',
+  'Desa/Kelurahan',
+  'Kecamatan',
+  'Kab./Kota',
+  'Provinsi',
+  'Kode Pos',
+  'Nama Ayah',
+  'NIK Ayah',
+  'Pendidikan Ayah',
+  'Pekerjaan Ayah',
+  'No. HP/WA Ayah',
+  'Nama Ibu',
+  'NIK Ibu',
+  'Pendidikan Ibu',
+  'Pekerjaan Ibu',
+  'No. HP/WA Ibu',
+  'Nama Wali',
+  'Hubungan Wali',
+  'No. HP/WA Wali',
+  'Asal Sekolah (TK/RA/PAUD)',
+  'NPSN Sekolah Asal',
+  'Alamat Sekolah Asal',
+  'Tahun Lulus',
+  'Catatan Pendidikan',
+  'Akta Kelahiran (URL)',
+  'Kartu Keluarga (URL)',
+  'KTP Ayah (URL)',
+  'KTP Ibu (URL)',
+  'Pas Foto (URL)',
+  'Ijazah/SKL TK (URL)'
+];
+
+function jsonOut(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function getOrCreatePpdbSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(SHEET_NAME_PPDB);
+  if (!sh) {
+    sh = ss.insertSheet(SHEET_NAME_PPDB);
+  }
+  if (sh.getLastRow() === 0) {
+    sh.appendRow(PPDB_HEADERS);
+    const headerRange = sh.getRange(1, 1, 1, PPDB_HEADERS.length);
+    headerRange.setBackground('#174C3C')
+      .setFontColor('#FFFFFF')
+      .setFontWeight('bold')
+      .setVerticalAlignment('middle');
+    sh.setFrozenRows(1);
+    sh.autoResizeColumns(1, Math.min(PPDB_HEADERS.length, 15));
+  }
+  return sh;
+}
+
+function getOrCreateFolder(parent, name) {
+  const iter = parent.getFoldersByName(name);
+  if (iter.hasNext()) return iter.next();
+  return parent.createFolder(name);
+}
+
+function doGet(e) {
+  const action = (e && e.parameter && e.parameter.action) || 'ping';
+
+  if (action === 'ping') {
+    return jsonOut({
+      ok: true,
+      service: 'PPDB MI Tsamrotul Huda',
+      message: 'Apps Script PPDB aktif dan siap menerima pendaftaran.',
+      server_time: new Date().toISOString()
+    });
+  }
+
+  if (action === 'list_registrations') {
+    const sh = getOrCreatePpdbSheet();
+    const last = sh.getLastRow();
+    if (last < 2) return jsonOut({ ok: true, count: 0, rows: [] });
+    const headers = sh.getRange(1, 1, 1, PPDB_HEADERS.length).getValues()[0];
+    const data = sh.getRange(2, 1, last - 1, PPDB_HEADERS.length).getValues();
+    const rows = data.map(function(r) {
+      const obj = {};
+      headers.forEach(function(h, idx) { obj[h] = r[idx]; });
+      return obj;
+    });
+    return jsonOut({ ok: true, count: rows.length, rows: rows });
+  }
+
+  return jsonOut({ ok: false, error: 'Action GET tidak dikenal: ' + action });
+}
+
+function doPost(e) {
+  try {
+    const raw = (e && e.postData && e.postData.contents) || '{}';
+    const body = JSON.parse(raw);
+    const action = body.action || '';
+
+    // 1. Upload dokumen persyaratan ke Google Drive
+    if (action === 'upload_file') {
+      const regNo = String(body.registration_no || 'UMUM').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const docType = String(body.doc_type || 'dokumen').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const origName = String(body.file_name || (docType + '.jpg'));
+      const mimeType = String(body.mime_type || 'application/octet-stream');
+      const base64Data = String(body.base64_data || '');
+
+      if (!base64Data) {
+        return jsonOut({ ok: false, error: 'Data file base64 kosong.' });
+      }
+
+      const rootFolder = getOrCreateFolder(DriveApp.getRootFolder(), FOLDER_DRIVE_NAME);
+      const studentFolder = getOrCreateFolder(rootFolder, regNo);
+
+      const bytes = Utilities.base64Decode(base64Data);
+      const storedName = regNo + '_' + docType + '_' + origName;
+      const blob = Utilities.newBlob(bytes, mimeType, storedName);
+      const file = studentFolder.createFile(blob);
+
+      // Agar panitia mudah membuka link berkas langsung dari Google Sheet
+      try {
+        file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      } catch (shareErr) {
+        // Lewati jika kebijakan Workspace membatasi sharing publik
+      }
+
+      return jsonOut({
+        ok: true,
+        drive_file_id: file.getId(),
+        storage_url: file.getUrl(),
+        file_name: storedName
+      });
+    }
+
+    // 2. Simpan baris data pendaftaran PPDB ke Google Sheet
+    if (action === 'log_registration') {
+      const d = body.data || {};
+      const sh = getOrCreatePpdbSheet();
+      const timestamp = Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyy-MM-dd HH:mm:ss');
+
+      // Gunakan tanda petik tunggal di depan NIK/NISN/HP agar angka 0 di depan tidak hilang di Sheet
+      function asText(v) {
+        const s = (v === undefined || v === null) ? '' : String(v).trim();
+        return s ? "'" + s : '';
+      }
+
+      function getFormulaSeparator_() {
+        try {
+          const loc = String(SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetLocale() || 'id_ID').toLowerCase();
+          if (/^(id|in|de|fr|es|it|nl|pt|pl|ru|tr|vi|cs|da|fi|hu|nb|no|ro|sk|sl|sv|uk)\b/.test(loc)) {
+            return ';';
+          }
+          return ',';
+        } catch (e) {
+          return ';';
+        }
+      }
+
+      function asHyperlink(v, label) {
+        const s = (v === undefined || v === null) ? '' : String(v).trim();
+        if (!s) return '';
+        if (/^https?:\/\//i.test(s)) {
+          const sep = getFormulaSeparator_();
+          return '=HYPERLINK("' + s.replace(/"/g, '""') + '"' + sep + '"' + String(label || 'Buka Berkas').replace(/"/g, '""') + '")';
+        }
+        return s;
+      }
+
+      const row = [
+        timestamp,
+        String(d.registration_no || ''),
+        String(d.access_code || ''),
+        String(d.status || 'Menunggu Verifikasi'),
+        String(d.program_class || ''),
+        String(d.student_name || ''),
+        asText(d.student_nik),
+        asText(d.student_nisn),
+        String(d.birth_place || ''),
+        String(d.birth_date || ''),
+        String(d.gender || ''),
+        String(d.religion || 'Islam'),
+        String(d.address || ''),
+        String(d.rt_rw || ''),
+        String(d.village || ''),
+        String(d.district || ''),
+        String(d.city || ''),
+        String(d.province || ''),
+        asText(d.postal_code),
+        String(d.father_name || ''),
+        asText(d.father_nik),
+        String(d.father_education || ''),
+        String(d.father_job || ''),
+        asText(d.father_phone),
+        String(d.mother_name || ''),
+        asText(d.mother_nik),
+        String(d.mother_education || ''),
+        String(d.mother_job || ''),
+        asText(d.mother_phone),
+        String(d.guardian_name || ''),
+        String(d.guardian_relation || ''),
+        asText(d.guardian_phone),
+        String(d.origin_school || ''),
+        asText(d.origin_npsn),
+        String(d.origin_address || ''),
+        asText(d.graduation_year),
+        String(d.education_notes || ''),
+        asHyperlink(d.doc_akta_url, 'Buka Akta Kelahiran'),
+        asHyperlink(d.doc_kk_url, 'Buka Kartu Keluarga'),
+        asHyperlink(d.doc_ktp_ayah_url, 'Buka KTP Ayah'),
+        asHyperlink(d.doc_ktp_ibu_url, 'Buka KTP Ibu'),
+        asHyperlink(d.doc_pas_foto_url, 'Buka Pas Foto'),
+        asHyperlink(d.doc_ijazah_tk_url, 'Buka Ijazah/SKL TK')
+      ];
+
+      sh.appendRow(row);
+      return jsonOut({
+        ok: true,
+        message: 'Data pendaftar PPDB berhasil disimpan ke Google Sheets.',
+        registration_no: String(d.registration_no || '')
+      });
+    }
+
+    // 3. Perbarui status pendaftar berdasarkan No. Registrasi (opsional)
+    if (action === 'update_status') {
+      const regNo = String(body.registration_no || '').trim();
+      const newStatus = String(body.status || '').trim();
+      if (!regNo || !newStatus) {
+        return jsonOut({ ok: false, error: 'registration_no dan status wajib diisi.' });
+      }
+      const sh = getOrCreatePpdbSheet();
+      const last = sh.getLastRow();
+      if (last >= 2) {
+        const regVals = sh.getRange(2, 2, last - 1, 1).getValues();
+        for (let i = 0; i < regVals.length; i++) {
+          if (String(regVals[i][0]).trim() === regNo) {
+            sh.getRange(i + 2, 4).setValue(newStatus);
+            return jsonOut({ ok: true, updated: true, registration_no: regNo, status: newStatus });
+          }
+        }
+      }
+      return jsonOut({ ok: false, error: 'No. Registrasi tidak ditemukan: ' + regNo });
+    }
+
+    return jsonOut({ ok: false, error: 'Action POST tidak dikenal: ' + action });
+  } catch (err) {
+    return jsonOut({ ok: false, error: err.message });
+  }
+}
